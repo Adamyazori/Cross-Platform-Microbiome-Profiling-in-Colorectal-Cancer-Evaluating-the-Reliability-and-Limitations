@@ -10,4 +10,4 @@
 #SBATCH --job-name="metawrap"
 
 
-gzip SRR23959446_2.fastq 
+gzip *.fastq 
