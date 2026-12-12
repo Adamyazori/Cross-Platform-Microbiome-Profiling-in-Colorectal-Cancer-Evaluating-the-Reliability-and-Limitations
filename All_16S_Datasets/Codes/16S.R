@@ -68,7 +68,7 @@ library("ggplot2")
 
 
 # Reading files
-fastq_files= "/mnt/scratch/adamssei/COLONIZATION_DYNAMICS/PRJEB46353/FASTQ/" #here you will give the folder name where your fastq files are.
+fastq_files= "/mnt/scratch/adamssei/COLONIZATION_DYNAMICS/HUMAN_PRJEB46353_FFPE_16S_MICROBIOME/FASTQ/" #here you will give the folder name where your fastq files are.
 list.files(fastq_files) #listing fastq files
 
 
@@ -122,7 +122,7 @@ filtRs <- file.path(filt_path, paste0(sampleNames, "_R_filt.fastq.gz"))
 
 #can trim the reads according to what fits your dataset by changing the numbers in 'truncLen=c(240,160)'
 #additionally you can change your maxEE based off of what you are wanting (based off of expected errors)
-out <- filterAndTrim(fnFs, filtFs, fnRs, filtRs, truncLen=c(250,230),
+out <- filterAndTrim(fnFs, filtFs, fnRs, filtRs, truncLen=c(300,270),
 		                         maxN=0, maxEE=c(2,2), truncQ=2, rm.phix=TRUE,
 					                   compress=TRUE, multithread=TRUE, matchIDs = F)
 #truncLen = C(240,150): truncating forward and reverse reads to desired length
