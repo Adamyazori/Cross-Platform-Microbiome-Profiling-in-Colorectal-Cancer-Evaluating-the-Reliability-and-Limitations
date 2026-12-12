@@ -13,7 +13,7 @@
 module purge
 module load Miniforge3
 conda activate kraken2
-cd /mnt/scratch/adamssei/COLONIZATION_DYNAMICS/PRJEB6070/WGS/FAT4/FATT6/
+cd /mnt/scratch/adamssei/RNASeq/
 mkdir -p kraken_out reports
 
 for R1 in *_1.fastq.gz
