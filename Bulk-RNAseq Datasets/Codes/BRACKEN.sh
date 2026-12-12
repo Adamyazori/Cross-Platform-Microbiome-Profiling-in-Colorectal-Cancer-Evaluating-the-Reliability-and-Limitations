@@ -17,7 +17,7 @@ conda activate kraken2_env
 #mkdir -p bracken_out
 
 
-for REPORT in /mnt/scratch/adamssei/COLONIZATION_DYNAMICS/PRJEB6070/WGS/reports/*.report
+for REPORT in /mnt/scratch/adamssei/RNASeq/reports/*.report
 do
     SAMPLE=$(basename $REPORT .report)
 
