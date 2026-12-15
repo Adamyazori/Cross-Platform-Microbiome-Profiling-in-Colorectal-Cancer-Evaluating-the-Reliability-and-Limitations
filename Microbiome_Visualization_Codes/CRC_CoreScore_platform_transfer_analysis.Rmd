@@ -1,0 +1,883 @@
+---
+title: "CRC Cross-Platform CoreScore and Platform-Transfer Analysis"
+author: "Seidu.Adams"
+date: "`r Sys.Date()`"
+output: html_document
+---
+
+This file picks up right where `Microbiome_16S_rna_wgs_06272026.Rmd` leaves
+off. The first few chunks below rebuild `ps_filt`, `da_results`, and
+`shared_signatures` from `ps_all.RData` using the exact same logic as that
+file, so this document knits on its own. If you already have those three
+objects sitting in your R session from running the base pipeline, you can
+skip straight to the "Convergent core genus panel" section and it will pick
+them up as-is instead of recomputing them.
+
+The alpha/beta-diversity plots, PERMANOVA tables, and ANCOM-BC2 volcano/heat
+map figures from the base pipeline are **not** reproduced here -- they still
+live in `Microbiome_16S_rna_wgs_06272026.Rmd`. This file is scoped to the new
+analysis: a composite diagnostic score built from the convergent genus panel,
+nested likelihood-ratio tests, repeated cross-validated performance, and the
+cross-platform transfer benchmark.
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = TRUE)
+```
+
+## 0. Packages, paths, and settings
+
+Adjust the path in the `load()` call below if `ps_all.RData` lives somewhere
+other than the folder you gave me.
+
+```{r packages-and-settings}
+setwd("F:/Cleaned Datasets and Compressed Files")
+load("ps_all.RData")   # expects this to produce an object named ps_all
+
+library(phyloseq)
+library(tidyverse)
+library(ANCOMBC)
+library(glmnet)
+library(pROC)
+library(broom)
+
+set.seed(1234)
+
+platform_col  <- "Library"      # AMPLICON, WGS, RNA-seq, etc.
+group_col     <- "Condition"    # Normal vs CRC/cancer/tumor
+study_col     <- "Study"        # batch/cohort adjustment
+tissue_col    <- "Tissue.Type"  # Stool, tissue, etc.
+run_col       <- "Run"
+control_level <- "Normal"
+case_level    <- "Tumor"
+tax_rank      <- "Genus"
+min_prev      <- 0.05
+
+outdir <- "CRC_cross_platform_results"
+dir.create(outdir, showWarnings = FALSE, recursive = TRUE)
+```
+
+## 1. Metadata check and cleanup
+
+Same as section 1 of the base pipeline: confirms the required columns exist
+and sets `Normal` as the reference level.
+
+```{r clean-metadata}
+stopifnot(inherits(ps_all, "phyloseq"))
+
+meta <- data.frame(sample_data(ps_all))
+
+required_cols <- c(run_col, group_col, study_col, tissue_col, platform_col)
+missing_cols <- setdiff(required_cols, colnames(meta))
+if (length(missing_cols) > 0) {
+  stop("Missing metadata columns: ", paste(missing_cols, collapse = ", "))
+}
+
+sample_data(ps_all)[[platform_col]] <- factor(sample_data(ps_all)[[platform_col]])
+sample_data(ps_all)[[group_col]]    <- factor(sample_data(ps_all)[[group_col]])
+sample_data(ps_all)[[study_col]]    <- factor(sample_data(ps_all)[[study_col]])
+sample_data(ps_all)[[tissue_col]]   <- factor(sample_data(ps_all)[[tissue_col]])
+
+sample_data(ps_all)[[group_col]] <- relevel(
+  sample_data(ps_all)[[group_col]],
+  ref = control_level
+)
+
+sample_counts <- data.frame(sample_data(ps_all)) %>%
+  count(.data[[platform_col]], .data[[group_col]], .data[[study_col]], .data[[tissue_col]])
+
+write.csv(
+  sample_counts,
+  file.path(outdir, "Table_1_sample_counts_by_library_condition_study_tissue.csv"),
+  row.names = FALSE
+)
+
+sample_counts
+```
+
+## 2. Genus-level agglomeration and prevalence filtering
+
+Same as section 2 of the base pipeline: collapses to genus level and keeps
+taxa detected in at least `min_prev` of samples within at least one platform.
+
+```{r build-ps-filt}
+if (!tax_rank %in% rank_names(ps_all)) {
+  stop(
+    "tax_rank not found. Available ranks are: ",
+    paste(rank_names(ps_all), collapse = ", ")
+  )
+}
+
+ps_genus <- tax_glom(ps_all, taxrank = tax_rank, NArm = FALSE)
+ps_genus <- prune_samples(sample_sums(ps_genus) > 0, ps_genus)
+ps_genus <- prune_taxa(taxa_sums(ps_genus) > 0, ps_genus)
+
+meta <- data.frame(sample_data(ps_genus))
+meta[[platform_col]] <- as.factor(meta[[platform_col]])
+
+keep_by_library <- lapply(levels(meta[[platform_col]]), function(lib) {
+  samples_lib <- rownames(meta)[meta[[platform_col]] == lib]
+  ps_lib <- prune_samples(samples_lib, ps_genus)
+
+  otu <- as(otu_table(ps_lib), "matrix")
+  if (!taxa_are_rows(ps_lib)) otu <- t(otu)
+
+  prev <- rowMeans(otu > 0)
+  names(prev)[prev >= min_prev]
+})
+
+keep_taxa <- unique(unlist(keep_by_library))
+
+ps_filt <- prune_taxa(keep_taxa, ps_genus)
+ps_filt <- prune_samples(sample_sums(ps_filt) > 0, ps_filt)
+
+cat("Taxa before filtering:", ntaxa(ps_genus), "\n")
+cat("Taxa after filtering :", ntaxa(ps_filt), "\n")
+cat("Samples retained     :", nsamples(ps_filt), "\n")
+```
+
+## 3. ANCOM-BC2 differential abundance, run separately per platform
+
+Same `run_ancombc2_library()` as the base pipeline: fits Condition (+ Study
+when estimable) within each platform, drops studies that don't contribute
+both Normal and Tumor samples, and returns tidy log-fold-change/q-value rows.
+
+```{r ancombc2-function}
+run_ancombc2_library <- function(lib) {
+
+  message("Running ANCOM-BC2 for library: ", lib)
+
+  meta0 <- data.frame(sample_data(ps_filt))
+
+  meta0$Condition   <- trimws(as.character(meta0$Condition))
+  meta0$Library     <- trimws(as.character(meta0$Library))
+  meta0$Study       <- trimws(as.character(meta0$Study))
+  meta0$Tissue.Type <- trimws(as.character(meta0$Tissue.Type))
+
+  sample_data(ps_filt)$Condition   <- factor(meta0$Condition)
+  sample_data(ps_filt)$Library     <- factor(meta0$Library)
+  sample_data(ps_filt)$Study       <- factor(meta0$Study)
+  sample_data(ps_filt)$Tissue.Type <- factor(meta0$Tissue.Type)
+
+  sample_data(ps_filt)$Condition <- relevel(
+    sample_data(ps_filt)$Condition,
+    ref = "Normal"
+  )
+
+  samps <- rownames(meta0)[meta0[[platform_col]] == lib]
+
+  ps_lib <- prune_samples(samps, ps_filt)
+  ps_lib <- prune_taxa(taxa_sums(ps_lib) > 0, ps_lib)
+
+  meta_lib <- data.frame(sample_data(ps_lib))
+
+  keep_samples <- rownames(meta_lib)[meta_lib$Condition %in% c("Normal", "Tumor")]
+  ps_lib <- prune_samples(keep_samples, ps_lib)
+  ps_lib <- prune_taxa(taxa_sums(ps_lib) > 0, ps_lib)
+
+  meta_lib <- data.frame(sample_data(ps_lib))
+
+  ps_lib@sam_data$Condition <- droplevels(factor(ps_lib@sam_data$Condition))
+  ps_lib@sam_data$Study     <- droplevels(factor(ps_lib@sam_data$Study))
+  ps_lib@sam_data$Tissue.Type <- droplevels(factor(ps_lib@sam_data$Tissue.Type))
+
+  ps_lib@sam_data$Condition <- relevel(ps_lib@sam_data$Condition, ref = "Normal")
+
+  meta_lib <- data.frame(sample_data(ps_lib))
+
+  valid_studies <- meta_lib %>%
+    dplyr::count(Study, Condition) %>%
+    tidyr::pivot_wider(
+      names_from = Condition,
+      values_from = n,
+      values_fill = 0
+    ) %>%
+    dplyr::filter(Normal > 0, Tumor > 0) %>%
+    dplyr::pull(Study)
+
+  keep_samples <- rownames(meta_lib)[meta_lib$Study %in% valid_studies]
+
+  ps_lib <- prune_samples(keep_samples, ps_lib)
+  ps_lib <- prune_taxa(taxa_sums(ps_lib) > 0, ps_lib)
+
+  meta_lib <- data.frame(sample_data(ps_lib))
+
+  ps_lib@sam_data$Condition <- droplevels(factor(ps_lib@sam_data$Condition))
+  ps_lib@sam_data$Study     <- droplevels(factor(ps_lib@sam_data$Study))
+  ps_lib@sam_data$Tissue.Type <- droplevels(factor(ps_lib@sam_data$Tissue.Type))
+  ps_lib@sam_data$Condition <- relevel(ps_lib@sam_data$Condition, ref = "Normal")
+
+  message("Samples retained for ", lib, ": ", nsamples(ps_lib))
+  print(table(sample_data(ps_lib)$Condition))
+  print(table(sample_data(ps_lib)$Study, sample_data(ps_lib)$Condition))
+
+  if (length(unique(sample_data(ps_lib)$Study)) > 1) {
+    fix_formula <- "Condition + Study"
+  } else {
+    fix_formula <- "Condition"
+  }
+
+  fit <- ANCOMBC::ancombc2(
+    data = ps_lib,
+    assay_name = "counts",
+    tax_level = NULL,
+    fix_formula = fix_formula,
+    p_adj_method = "BH",
+    prv_cut = min_prev,
+    lib_cut = 0,
+    group = "Condition",
+    struc_zero = TRUE,
+    neg_lb = TRUE,
+    alpha = 0.05,
+    global = FALSE,
+    pairwise = FALSE,
+    dunnet = FALSE,
+    trend = FALSE,
+    verbose = TRUE
+  )
+
+  res <- fit$res
+  tax_col <- if ("taxon" %in% colnames(res)) "taxon" else colnames(res)[1]
+
+  condition_lfc_cols <- grep("^lfc_Condition", colnames(res), value = TRUE)
+  if (length(condition_lfc_cols) == 0) {
+    stop("No Condition coefficient found for ", lib, ". Check colnames(fit$res).")
+  }
+
+  dplyr::bind_rows(lapply(condition_lfc_cols, function(lfc_col) {
+    contrast_name <- sub("^lfc_", "", lfc_col)
+    se_col   <- sub("^lfc_", "se_", lfc_col)
+    p_col    <- sub("^lfc_", "p_", lfc_col)
+    q_col    <- sub("^lfc_", "q_", lfc_col)
+    diff_col <- sub("^lfc_", "diff_", lfc_col)
+
+    tibble::tibble(
+      Library = lib,
+      Model = fix_formula,
+      Contrast = contrast_name,
+      Taxon = res[[tax_col]],
+      logFC = res[[lfc_col]],
+      SE = res[[se_col]],
+      p_value = res[[p_col]],
+      q_value = res[[q_col]],
+      Significant = res[[diff_col]]
+    )
+  }))
+}
+```
+
+```{r run-ancombc2}
+if (!exists("da_results")) {
+  da_results <- dplyr::bind_rows(
+    lapply(levels(factor(sample_data(ps_filt)[[platform_col]])), run_ancombc2_library)
+  )
+  write.csv(
+    da_results,
+    file.path(outdir, "Table_7_ANCOMBC2_differential_abundance_by_library.csv"),
+    row.names = FALSE
+  )
+}
+```
+
+## 4. Shared and platform-specific CRC signatures
+
+Same as section 7 of the base pipeline: taxa significant (q < 0.05) in the
+same direction in two or more platforms become the "convergent" signature
+set that everything below is built from.
+
+```{r shared-signatures}
+if (!exists("shared_signatures")) {
+  da_sig <- da_results %>%
+    filter(!is.na(q_value), q_value < 0.05, Significant == TRUE) %>%
+    mutate(Direction = ifelse(logFC > 0, "CRC_enriched", "Normal_enriched"))
+
+  shared_signatures <- da_sig %>%
+    distinct(Taxon, Contrast, Direction, Library) %>%
+    count(Taxon, Contrast, Direction, name = "N_libraries") %>%
+    filter(N_libraries >= 2) %>%
+    arrange(desc(N_libraries), Taxon)
+
+  write.csv(
+    shared_signatures,
+    file.path(outdir, "Table_8_shared_crc_signatures_across_libraries.csv"),
+    row.names = FALSE
+  )
+}
+
+shared_signatures
+```
+
+---
+
+# New analysis: composite CoreScore + platform-transfer benchmark
+
+Everything from here down is new. The base pipeline established that a set
+of genera is detected convergently across platforms and that sequencing
+platform dominates community variance. This section turns those descriptive
+results into a testable predictive framework, modeled on the nested-model /
+likelihood-ratio-test / cross-validated-AUC approach Asante-Asamani et al.
+(Cancer Manag Res, 2026) used for combining serum PVT1 + PSA into a
+diagnostic score.
+
+## 5. Convergent core genus panel
+
+```{r core-genus-panel}
+core_genera <- sort(unique(shared_signatures$Taxon))
+cat("Convergent (core) genus panel:", length(core_genera), "taxa\n")
+
+write.csv(
+  data.frame(Genus = core_genera),
+  file.path(outdir, "Table_11_core_genus_panel.csv"),
+  row.names = FALSE
+)
+
+if (length(core_genera) < 3) {
+  stop(
+    "Fewer than 3 convergent genera at q < 0.05 in >=2 platforms. ",
+    "Relax the ANCOM-BC2 threshold (e.g. q < 0.10) or substitute the ",
+    "presence/absence genus-overlap set (Fig. 1b) for core_genera before ",
+    "continuing."
+  )
+}
+
+core_genera
+```
+
+## 6. Helper functions
+
+CLR transform, feature-matrix construction, stratified folds, bootstrap
+class-balancing, the cross-fitted elastic-net score, ROC/AUC evaluation, the
+repeated-CV wrapper, and the nested likelihood-ratio test. These are used by
+every section below.
+
+```{r helper-functions}
+# Centered log-ratio transform with a single, globally fixed pseudocount so
+# values stay comparable across platforms.
+clr_transform <- function(mat, pseudo) {
+  mat_p <- mat + pseudo
+  mat_p <- mat_p / rowSums(mat_p)
+  log_mat <- log(mat_p)
+  sweep(log_mat, 1, rowMeans(log_mat), "-")
+}
+
+# Build a samples x core-genera relative-abundance matrix for one platform
+# (or a platform x tissue-type stratum), plus outcome/covariate columns.
+build_feature_matrix <- function(ps, sample_ids, genera,
+                                  platform_col, group_col, study_col,
+                                  tissue_col, control_level, case_level,
+                                  tax_rank) {
+
+  meta <- data.frame(sample_data(ps))
+  sample_ids <- intersect(sample_ids, rownames(meta))
+  sample_ids <- sample_ids[meta[sample_ids, group_col] %in% c(control_level, case_level)]
+  if (length(sample_ids) < 6) return(NULL)
+
+  ps_sub <- prune_samples(sample_ids, ps)
+  ps_sub <- prune_taxa(taxa_sums(ps_sub) > 0, ps_sub)
+  ps_rel <- transform_sample_counts(ps_sub, function(x) x / sum(x))
+
+  tax_tab <- as.data.frame(tax_table(ps_rel))
+  genus_map <- setNames(as.character(tax_tab[[tax_rank]]), rownames(tax_tab))
+
+  keep_ids <- names(genus_map)[genus_map %in% genera]
+  keep_ids <- intersect(keep_ids, taxa_names(ps_rel))
+  if (length(keep_ids) == 0) return(NULL)
+
+  ps_core <- prune_taxa(keep_ids, ps_rel)
+  otu <- as(otu_table(ps_core), "matrix")
+  if (!taxa_are_rows(ps_core)) otu <- t(otu)
+  otu <- t(otu)  # samples x taxa
+  colnames(otu) <- genus_map[colnames(otu)]
+
+  # collapse multiple ASVs/OTUs mapping to the same genus by summing
+  otu_df <- as.data.frame(otu) %>%
+    tibble::rownames_to_column("SampleID") %>%
+    tidyr::pivot_longer(-SampleID, names_to = "Genus", values_to = "RelAbund") %>%
+    dplyr::group_by(SampleID, Genus) %>%
+    dplyr::summarise(RelAbund = sum(RelAbund), .groups = "drop") %>%
+    tidyr::pivot_wider(names_from = Genus, values_from = RelAbund, values_fill = 0)
+
+  missing_genera <- setdiff(genera, colnames(otu_df))
+  for (g in missing_genera) otu_df[[g]] <- 0
+  otu_df <- otu_df[, c("SampleID", genera)]
+
+  meta_sub <- meta[otu_df$SampleID, c(group_col, study_col, tissue_col), drop = FALSE] %>%
+    tibble::rownames_to_column("SampleID")
+
+  out <- dplyr::inner_join(meta_sub, otu_df, by = "SampleID")
+  out$Outcome <- factor(out[[group_col]], levels = c(control_level, case_level))
+  out
+}
+
+# Stratified k-fold assignment (base R, no extra dependency)
+stratified_folds <- function(y, k) {
+  k <- max(2, as.integer(k))  # a 1-fold split leaves no training data
+  folds <- integer(length(y))
+  for (lev in levels(y)) {
+    idx <- which(y == lev)
+    idx <- sample(idx)
+    folds[idx] <- rep(1:k, length.out = length(idx))
+  }
+  folds
+}
+
+# Bootstrap-oversample the minority class within a training set only (never
+# applied across the train/test boundary, to avoid leakage)
+balance_bootstrap <- function(idx, y) {
+  tab <- table(y[idx])
+  if (length(tab) < 2 || min(tab) == 0) return(idx)
+  majority_n <- max(tab)
+  unlist(lapply(names(tab), function(lev) {
+    lev_idx <- idx[y[idx] == lev]
+    sample(lev_idx, size = majority_n, replace = TRUE)
+  }))
+}
+
+# Cross-fitted elastic-net logistic score: returns out-of-fold linear
+# predictors for every sample (used for the LRT and threshold metrics) plus
+# a model fit on the full dataset (used for the platform-transfer test).
+cv_core_score <- function(X, y, k = 5, alpha = 0.5, balance = TRUE) {
+
+  k <- max(2, as.integer(k))
+  n <- nrow(X)
+  folds <- stratified_folds(y, k)
+  oof_score <- rep(NA_real_, n)
+
+  safe_nfolds <- function(idx) max(3, min(5, length(idx) %/% 3))
+
+  for (f in seq_len(k)) {
+    train_idx <- which(folds != f)
+    test_idx  <- which(folds == f)
+    if (balance) train_idx <- balance_bootstrap(train_idx, y)
+
+    fit <- tryCatch(
+      glmnet::cv.glmnet(
+        x = X[train_idx, , drop = FALSE],
+        y = y[train_idx],
+        family = "binomial",
+        alpha = alpha,
+        nfolds = safe_nfolds(train_idx),
+        type.measure = "auc"
+      ),
+      error = function(e) NULL
+    )
+    if (is.null(fit)) next
+
+    oof_score[test_idx] <- as.numeric(predict(
+      fit, newx = X[test_idx, , drop = FALSE], s = "lambda.min", type = "link"
+    ))
+  }
+
+  final_train_idx <- seq_len(n)
+  if (balance) final_train_idx <- balance_bootstrap(final_train_idx, y)
+  final_fit <- tryCatch(
+    glmnet::cv.glmnet(
+      x = X[final_train_idx, , drop = FALSE],
+      y = y[final_train_idx],
+      family = "binomial",
+      alpha = alpha,
+      nfolds = safe_nfolds(final_train_idx),
+      type.measure = "auc"
+    ),
+    error = function(e) NULL
+  )
+
+  list(oof_score = oof_score, final_fit = final_fit)
+}
+
+# ROC/AUC + Youden-threshold performance metrics, PVT1-Table-3-5 style.
+# boot_n controls the ci.auc() bootstrap resamples: lower it (e.g. 200) for
+# faster iteration during development, raise it back to 2000 (pROC's
+# default) for the numbers that go in the manuscript.
+evaluate_score <- function(y, score, boot_n = 1000) {
+  ok <- !is.na(score)
+  y <- y[ok]; score <- score[ok]
+  if (length(unique(y)) < 2 || length(y) < 6) return(NULL)
+
+  roc_obj <- pROC::roc(response = y, predictor = score, quiet = TRUE, direction = "<")
+  ci_auc <- tryCatch(
+    as.numeric(pROC::ci.auc(roc_obj, boot.n = boot_n)),
+    error = function(e) c(NA, NA, NA)
+  )
+  best <- pROC::coords(
+    roc_obj, "best", best.method = "youden",
+    ret = c("threshold", "sensitivity", "specificity", "ppv", "npv", "accuracy"),
+    transpose = FALSE
+  )
+  data.frame(
+    n = length(y),
+    AUC = as.numeric(pROC::auc(roc_obj)),
+    AUC_lower = ci_auc[1],
+    AUC_upper = ci_auc[3],
+    Threshold = best$threshold[1],
+    Accuracy = best$accuracy[1],
+    Sensitivity = best$sensitivity[1],
+    Specificity = best$specificity[1],
+    PPV = best$ppv[1],
+    NPV = best$npv[1]
+  )
+}
+
+# Repeated CV wrapper: reruns cv_core_score R times with fresh fold splits
+# and reports the mean +/- 95% CI across repetitions, matching the "4-fold,
+# 10 repetitions" design in the PVT1 paper.
+repeated_cv_performance <- function(X, y, k = 5, reps = 10, alpha = 0.5, balance = TRUE) {
+  aucs <- rep(NA_real_, reps)  # NA (not 0) for failed reps, so they don't
+                                # silently deflate the mean AUC
+  metrics_list <- vector("list", reps)
+  for (r in seq_len(reps)) {
+    res <- cv_core_score(X, y, k = k, alpha = alpha, balance = balance)
+    perf <- evaluate_score(y, res$oof_score)
+    if (is.null(perf)) next
+    aucs[r] <- perf$AUC
+    metrics_list[[r]] <- perf
+  }
+  metrics_df <- dplyr::bind_rows(metrics_list)
+  data.frame(
+    reps = sum(!is.na(aucs)),
+    mean_AUC = mean(aucs, na.rm = TRUE),
+    AUC_CI_lower = mean(aucs, na.rm = TRUE) - 1.96 * sd(aucs, na.rm = TRUE) / sqrt(sum(!is.na(aucs))),
+    AUC_CI_upper = mean(aucs, na.rm = TRUE) + 1.96 * sd(aucs, na.rm = TRUE) / sqrt(sum(!is.na(aucs))),
+    mean_Accuracy = mean(metrics_df$Accuracy, na.rm = TRUE),
+    mean_Sensitivity = mean(metrics_df$Sensitivity, na.rm = TRUE),
+    mean_Specificity = mean(metrics_df$Specificity, na.rm = TRUE),
+    mean_PPV = mean(metrics_df$PPV, na.rm = TRUE),
+    mean_NPV = mean(metrics_df$NPV, na.rm = TRUE)
+  )
+}
+
+# Likelihood ratio test: does the cross-fitted CoreScore improve on a
+# Study-only (or intercept-only) model? Mirrors PVT1 Table 2.
+core_score_lrt <- function(df, oof_score) {
+  df$CoreScore <- oof_score
+  df <- df[!is.na(df$CoreScore), ]
+  if (nrow(df) < 6 || length(unique(df$Outcome)) < 2) return(NULL)
+
+  has_study <- length(unique(droplevels(factor(df[[study_col]])))) > 1
+  base_formula <- if (has_study) Outcome ~ Study else Outcome ~ 1
+  full_formula  <- if (has_study) Outcome ~ Study + CoreScore else Outcome ~ CoreScore
+
+  m0 <- tryCatch(glm(base_formula, data = df, family = binomial()), error = function(e) NULL)
+  m1 <- tryCatch(glm(full_formula, data = df, family = binomial()), error = function(e) NULL)
+  if (is.null(m0) || is.null(m1)) return(NULL)
+
+  lrt <- tryCatch(anova(m0, m1, test = "LRT"), error = function(e) NULL)
+  if (is.null(lrt)) return(NULL)
+
+  data.frame(
+    n = nrow(df),
+    base_model = deparse(base_formula),
+    full_model = deparse(full_formula),
+    LRT_p_value = tail(lrt$`Pr(>Chi)`, 1),
+    CoreScore_coef = coef(m1)["CoreScore"]
+  )
+}
+```
+
+## 7. Per-platform: nested LRT + repeated-CV performance
+
+Mirrors Tables 2-4 of the PVT1 paper: for each platform, fit the CoreScore,
+test whether it beats a Study-only baseline (LRT), and evaluate it with
+repeated stratified cross-validation.
+
+```{r per-platform-lrt-cv}
+meta_all <- data.frame(sample_data(ps_filt))
+platforms <- levels(droplevels(factor(meta_all[[platform_col]])))
+
+# fixed pseudocount, computed once across all platforms so CLR values stay
+# on a comparable scale when the trained model is applied to a different
+# platform in the transfer test below
+global_pseudo <- {
+  ps_rel_all <- transform_sample_counts(ps_filt, function(x) x / sum(x))
+  otu_all <- as(otu_table(ps_rel_all), "matrix")
+  if (!taxa_are_rows(ps_rel_all)) otu_all <- t(otu_all)
+  min(otu_all[otu_all > 0], na.rm = TRUE) / 2
+}
+
+platform_data <- list()
+lrt_results <- list()
+perf_results <- list()
+
+for (lib in platforms) {
+  samp_ids <- rownames(meta_all)[meta_all[[platform_col]] == lib]
+  df <- build_feature_matrix(
+    ps_filt, samp_ids, core_genera, platform_col, group_col, study_col,
+    tissue_col, control_level, case_level, tax_rank
+  )
+  if (is.null(df)) {
+    message("Skipping ", lib, ": fewer than 6 usable samples.")
+    next
+  }
+  platform_data[[lib]] <- df
+
+  y <- df$Outcome
+  min_class_n <- min(table(y))
+  if (min_class_n < 4) {
+    message(
+      "Skipping ", lib, ": fewer than 4 samples in the minority class ",
+      "(n = ", min_class_n, "). Too small for cross-validated modeling -- ",
+      "this mirrors how the PVT1 paper flagged its n=2 high-grade moAA ",
+      "stratum as untestable rather than fitting an unstable model to it."
+    )
+    next
+  }
+  k_platform <- max(2, min(5, floor(min_class_n / 2)))
+
+  X <- clr_transform(as.matrix(df[, core_genera, drop = FALSE]), global_pseudo)
+
+  cv_res <- cv_core_score(X, y, k = k_platform, alpha = 0.5)
+  lrt_res <- core_score_lrt(df, cv_res$oof_score)
+  if (!is.null(lrt_res)) lrt_res$Library <- lib
+  lrt_results[[lib]] <- lrt_res
+
+  perf_res <- repeated_cv_performance(X, y, k = k_platform, reps = 10)
+  perf_res$Library <- lib
+  perf_res$n_tumor <- sum(y == case_level)
+  perf_res$n_normal <- sum(y == control_level)
+  perf_results[[lib]] <- perf_res
+}
+
+lrt_table <- dplyr::bind_rows(lrt_results)
+perf_table <- dplyr::bind_rows(perf_results)
+
+write.csv(lrt_table, file.path(outdir, "Table_12_CoreScore_LRT_by_platform.csv"), row.names = FALSE)
+write.csv(perf_table, file.path(outdir, "Table_13_CoreScore_repeatedCV_performance_by_platform.csv"), row.names = FALSE)
+
+lrt_table
+perf_table
+```
+
+## 8. Cross-platform transfer test
+
+Trains CoreScore on the largest platform, freezes it, and applies it to the
+other platforms with no retraining. Benchmarks the transferred AUC against a
+natively trained model on the target platform and a permuted-label null, so
+you get a "percent of native AUC retained" figure for each target.
+
+```{r transfer-test}
+reference_platform <- names(platform_data)[which.max(sapply(platform_data, nrow))]
+cat("Reference platform for transfer training:", reference_platform, "\n")
+
+ref_df <- platform_data[[reference_platform]]
+X_ref <- clr_transform(as.matrix(ref_df[, core_genera, drop = FALSE]), global_pseudo)
+y_ref <- ref_df$Outcome
+
+ref_idx_bal <- balance_bootstrap(seq_len(nrow(X_ref)), y_ref)
+transfer_model <- tryCatch(
+  glmnet::cv.glmnet(
+    x = X_ref[ref_idx_bal, , drop = FALSE],
+    y = y_ref[ref_idx_bal],
+    family = "binomial",
+    alpha = 0.5,
+    nfolds = max(3, min(5, length(ref_idx_bal) %/% 3)),
+    type.measure = "auc"
+  ),
+  error = function(e) stop(
+    "Could not fit the transfer model on ", reference_platform,
+    " (n = ", length(ref_idx_bal), "). Original error: ", conditionMessage(e)
+  )
+)
+
+n_perm <- 500
+transfer_results <- list()
+
+for (lib in setdiff(names(platform_data), reference_platform)) {
+  df <- platform_data[[lib]]
+  X <- clr_transform(as.matrix(df[, core_genera, drop = FALSE]), global_pseudo)
+  y <- df$Outcome
+
+  transfer_score <- as.numeric(predict(transfer_model, newx = X, s = "lambda.min", type = "link"))
+  transfer_perf <- evaluate_score(y, transfer_score)
+  if (is.null(transfer_perf)) next
+
+  # permuted-label null: same transferred scores, shuffled labels
+  perm_auc <- replicate(n_perm, {
+    y_perm <- sample(y)
+    tryCatch(as.numeric(pROC::auc(pROC::roc(y_perm, transfer_score, quiet = TRUE, direction = "<"))),
+             error = function(e) NA)
+  })
+  perm_auc <- perm_auc[!is.na(perm_auc)]
+
+  native_auc <- perf_table$mean_AUC[perf_table$Library == lib]
+  native_auc <- if (length(native_auc) == 0) NA else native_auc
+
+  transfer_results[[lib]] <- data.frame(
+    Reference_platform = reference_platform,
+    Target_platform = lib,
+    n = transfer_perf$n,
+    Transfer_AUC = transfer_perf$AUC,
+    Transfer_AUC_lower = transfer_perf$AUC_lower,
+    Transfer_AUC_upper = transfer_perf$AUC_upper,
+    Native_AUC = native_auc,
+    Percent_native_AUC_retained = 100 * (transfer_perf$AUC - 0.5) / (native_auc - 0.5),
+    Null_AUC_mean = mean(perm_auc),
+    Null_AUC_97.5pct = as.numeric(quantile(perm_auc, 0.975)),
+    Sensitivity = transfer_perf$Sensitivity,
+    Specificity = transfer_perf$Specificity,
+    PPV = transfer_perf$PPV,
+    NPV = transfer_perf$NPV
+  )
+}
+
+transfer_table <- dplyr::bind_rows(transfer_results)
+write.csv(transfer_table, file.path(outdir, "Table_14_CoreScore_platform_transfer.csv"), row.names = FALSE)
+transfer_table
+```
+
+## 9. Tissue-type-stratified repeat
+
+Analogous to the moAA subgroup analysis in the PVT1 paper. Also
+operationalizes the tumor/normal core-overlap asymmetry from Fig. 2b-c of
+the base pipeline (44 shared genera in tumor vs. 8 in normal) as a testable
+comparison rather than a Venn-diagram count.
+
+```{r tissue-stratified}
+min_stratum_n <- 10
+tissue_levels <- levels(droplevels(factor(meta_all[[tissue_col]])))
+tissue_strat_results <- list()
+
+for (tt in tissue_levels) {
+  for (lib in platforms) {
+    samp_ids <- rownames(meta_all)[
+      meta_all[[platform_col]] == lib & meta_all[[tissue_col]] == tt
+    ]
+    df <- build_feature_matrix(
+      ps_filt, samp_ids, core_genera, platform_col, group_col, study_col,
+      tissue_col, control_level, case_level, tax_rank
+    )
+    if (is.null(df) || nrow(df) < min_stratum_n || length(unique(df$Outcome)) < 2) next
+
+    X <- clr_transform(as.matrix(df[, core_genera, drop = FALSE]), global_pseudo)
+    y <- df$Outcome
+    k_use <- min(5, floor(min(table(y)) / 2))
+    if (k_use < 2) next
+
+    perf <- repeated_cv_performance(X, y, k = k_use, reps = 10)
+    perf$Library <- lib
+    perf$Tissue_type <- tt
+    perf$n_tumor <- sum(y == case_level)
+    perf$n_normal <- sum(y == control_level)
+    tissue_strat_results[[paste(lib, tt, sep = "_")]] <- perf
+  }
+}
+
+tissue_strat_table <- dplyr::bind_rows(tissue_strat_results)
+write.csv(
+  tissue_strat_table,
+  file.path(outdir, "Table_15_CoreScore_performance_by_platform_and_tissue.csv"),
+  row.names = FALSE
+)
+tissue_strat_table
+```
+
+## 10. Figures
+
+```{r figures}
+if (nrow(perf_table) > 0) {
+  p_auc_native <- ggplot(perf_table, aes(x = Library, y = mean_AUC)) +
+    geom_col(fill = "#4477AA", width = 0.6) +
+    geom_errorbar(aes(ymin = AUC_CI_lower, ymax = AUC_CI_upper), width = 0.15) +
+    geom_hline(yintercept = 0.5, linetype = "dashed", color = "grey40") +
+    coord_cartesian(ylim = c(0, 1)) +
+    theme_bw() +
+    labs(
+      x = NULL, y = "Mean AUC (10x repeated CV)",
+      title = "CoreScore diagnostic performance within each platform"
+    )
+  ggsave(
+    file.path(outdir, "Fig_7_CoreScore_native_AUC_by_platform.png"),
+    p_auc_native, width = 6, height = 4, dpi = 300
+  )
+  p_auc_native
+}
+
+if (nrow(transfer_table) > 0) {
+  transfer_plot_df <- transfer_table %>%
+    dplyr::select(Target_platform, Transfer_AUC, Transfer_AUC_lower,
+                   Transfer_AUC_upper, Native_AUC, Null_AUC_mean) %>%
+    tidyr::pivot_longer(
+      cols = c(Transfer_AUC, Native_AUC, Null_AUC_mean),
+      names_to = "Model", values_to = "AUC"
+    )
+
+  p_transfer <- ggplot(
+    transfer_plot_df,
+    aes(x = Target_platform, y = AUC, fill = Model)
+  ) +
+    geom_col(position = position_dodge(width = 0.7), width = 0.6) +
+    geom_errorbar(
+      data = dplyr::filter(transfer_plot_df, Model == "Transfer_AUC"),
+      aes(ymin = Transfer_AUC_lower, ymax = Transfer_AUC_upper),
+      position = position_dodge(width = 0.7), width = 0.15
+    ) +
+    geom_hline(yintercept = 0.5, linetype = "dashed", color = "grey40") +
+    coord_cartesian(ylim = c(0, 1)) +
+    theme_bw() +
+    labs(
+      x = paste0("Target platform (trained on ", reference_platform, ")"),
+      y = "AUC",
+      title = "CoreScore transfer performance vs. native and null models"
+    )
+  ggsave(
+    file.path(outdir, "Fig_8_CoreScore_platform_transfer.png"),
+    p_transfer, width = 7, height = 4.5, dpi = 300
+  )
+  p_transfer
+}
+```
+
+## 11. Export a reusable scoring object
+
+Packages the trained transfer model into a single `.rds` bundle with a
+`score_new_samples()` function attached, so the composite score can be
+applied to a brand-new genus-abundance table without re-running this whole
+document -- this is the "tool" piece the editor's rejection was asking for.
+
+```{r export-model}
+score_new_samples <- function(otu_counts, tax_table_df, model_bundle) {
+  # otu_counts: samples x taxa raw count matrix (samples in rows)
+  # tax_table_df: data.frame with a column matching model_bundle$tax_rank,
+  #   rownames matching colnames(otu_counts)
+  # model_bundle: the list saved below (core_genera, global_pseudo,
+  #   transfer_model, tax_rank)
+  rel <- otu_counts / rowSums(otu_counts)
+  genus_map <- setNames(
+    as.character(tax_table_df[[model_bundle$tax_rank]]),
+    rownames(tax_table_df)
+  )
+  keep <- intersect(colnames(rel), names(genus_map))
+  rel <- rel[, keep, drop = FALSE]
+  colnames(rel) <- genus_map[keep]
+
+  agg <- t(rowsum(t(rel), group = colnames(rel)))
+  missing_genera <- setdiff(model_bundle$core_genera, colnames(agg))
+  for (g in missing_genera) agg <- cbind(agg, setNames(data.frame(rep(0, nrow(agg))), g))
+  agg <- as.matrix(agg[, model_bundle$core_genera, drop = FALSE])
+
+  X_new <- clr_transform(agg, model_bundle$global_pseudo)
+  as.numeric(predict(
+    model_bundle$transfer_model, newx = X_new, s = "lambda.min", type = "response"
+  ))
+}
+
+crc_corescore_bundle <- list(
+  core_genera = core_genera,
+  global_pseudo = global_pseudo,
+  transfer_model = transfer_model,
+  reference_platform = reference_platform,
+  tax_rank = tax_rank,
+  score_new_samples = score_new_samples
+)
+
+saveRDS(
+  crc_corescore_bundle,
+  file.path(outdir, "CRC_CoreScore_model_bundle.rds")
+)
+
+cat(
+  "Saved reusable model bundle to ",
+  file.path(outdir, "CRC_CoreScore_model_bundle.rds"),
+  "\nApply it to a new dataset with:\n",
+  "  bundle <- readRDS('CRC_CoreScore_model_bundle.rds')\n",
+  "  bundle$score_new_samples(new_otu_counts, new_tax_table, bundle)\n"
+)
+```

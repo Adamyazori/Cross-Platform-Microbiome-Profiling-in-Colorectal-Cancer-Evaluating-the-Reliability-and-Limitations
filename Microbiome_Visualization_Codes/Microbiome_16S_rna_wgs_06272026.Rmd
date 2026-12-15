@@ -1,0 +1,640 @@
+---
+title: "Microbiome_16S_RNA_WGS"
+author: "Seidu.Adams"
+date: "`r Sys.Date()`"
+output: html_document
+---
+
+
+
+```{r}
+load("ps_all.RData")
+library(phyloseq)
+setwd("F:/Cleaned Datasets and Compressed Files")
+platform_col <- "Library"      # AMPLICON, WGS, RNA-seq, etc.
+group_col    <- "Condition"    # Normal vs CRC/cancer/tumor
+study_col    <- "Study"        # batch/cohort adjustment
+tissue_col   <- "Tissue Type"  # Stool, tissue, etc.
+run_col      <- "Run"
+```
+
+
+
+```{r}
+# ============================================================
+# Cross-platform CRC microbiome analysis using merged ps_all
+# Metadata columns:
+# Run, Condition, Study, Tissue.Type, Library
+# ============================================================
+
+library(phyloseq)
+library(tidyverse)
+library(vegan)
+library(ANCOMBC)
+library(broom)
+library(pheatmap)
+
+# ----------------------------
+# 0. User settings
+# ----------------------------
+
+platform_col <- "Library"
+group_col    <- "Condition"
+study_col    <- "Study"
+tissue_col   <- "Tissue.Type"
+run_col      <- "Run"
+
+control_level <- "Normal"
+
+tax_rank <- "Genus"
+min_prev <- 0.05
+
+outdir <- "CRC_cross_platform_results"
+dir.create(outdir, showWarnings = FALSE)
+
+# ----------------------------
+# 1. Check and clean metadata
+# ----------------------------
+
+stopifnot(inherits(ps_all, "phyloseq"))
+
+meta <- data.frame(sample_data(ps_all))
+
+required_cols <- c(run_col, group_col, study_col, tissue_col, platform_col)
+missing_cols <- setdiff(required_cols, colnames(meta))
+
+if (length(missing_cols) > 0) {
+  stop("Missing metadata columns: ", paste(missing_cols, collapse = ", "))
+}
+
+# Convert metadata columns to factors
+sample_data(ps_all)[[platform_col]] <- factor(sample_data(ps_all)[[platform_col]])
+sample_data(ps_all)[[group_col]] <- factor(sample_data(ps_all)[[group_col]])
+sample_data(ps_all)[[study_col]] <- factor(sample_data(ps_all)[[study_col]])
+sample_data(ps_all)[[tissue_col]] <- factor(sample_data(ps_all)[[tissue_col]])
+
+# Set Normal as the reference group
+sample_data(ps_all)[[group_col]] <- relevel(
+  sample_data(ps_all)[[group_col]],
+  ref = control_level
+)
+
+# Inspect sample counts
+sample_counts <- data.frame(sample_data(ps_all)) %>%
+  count(.data[[platform_col]], .data[[group_col]], .data[[study_col]], .data[[tissue_col]])
+
+write.csv(
+  sample_counts,
+  file.path(outdir, "Table_1_sample_counts_by_library_condition_study_tissue.csv"),
+  row.names = FALSE
+)
+
+print(sample_counts)
+```
+
+
+
+
+
+
+```{r}
+# Check that the requested taxonomic rank exists
+if (!tax_rank %in% rank_names(ps_all)) {
+  stop(
+    "tax_rank not found. Available ranks are: ",
+    paste(rank_names(ps_all), collapse = ", ")
+  )
+}
+
+# Agglomerate to desired taxonomic rank
+ps_genus <- tax_glom(
+  ps_all,
+  taxrank = tax_rank,
+  NArm = FALSE
+)
+
+# Remove empty samples and taxa
+ps_genus <- prune_samples(sample_sums(ps_genus) > 0, ps_genus)
+ps_genus <- prune_taxa(taxa_sums(ps_genus) > 0, ps_genus)
+
+# Metadata
+meta <- data.frame(sample_data(ps_genus))
+
+# Ensure platform column is a factor
+meta[[platform_col]] <- as.factor(meta[[platform_col]])
+
+# Identify taxa present in at least min_prev proportion
+# of samples within at least one platform
+keep_by_library <- lapply(levels(meta[[platform_col]]), function(lib) {
+
+  # Subset samples for this platform
+  samples_lib <- rownames(meta)[meta[[platform_col]] == lib]
+
+  ps_lib <- prune_samples(samples_lib, ps_genus)
+
+  # Extract OTU table
+  otu <- as(otu_table(ps_lib), "matrix")
+
+  if (!taxa_are_rows(ps_lib)) {
+    otu <- t(otu)
+  }
+
+  # Calculate prevalence
+  prev <- rowMeans(otu > 0)
+
+  # Return taxa names meeting prevalence threshold
+  names(prev)[prev >= min_prev]
+
+})
+
+# Union of taxa passing prevalence filter in any platform
+keep_taxa <- unique(unlist(keep_by_library))
+
+# Filter phyloseq object
+ps_filt <- prune_taxa(keep_taxa, ps_genus)
+
+# Remove any empty samples created by filtering
+ps_filt <- prune_samples(sample_sums(ps_filt) > 0, ps_filt)
+
+# Summary
+cat("Taxa before filtering:", ntaxa(ps_genus), "\n")
+cat("Taxa after filtering :", ntaxa(ps_filt), "\n")
+cat("Samples retained     :", nsamples(ps_filt), "\n")
+```
+
+
+
+```{r}
+# ----------------------------
+# 3. Alpha diversity
+# ----------------------------
+
+alpha_df <- estimate_richness(ps_filt, measures = c("Observed", "Shannon", "Simpson")) %>%
+  rownames_to_column("SampleID") %>%
+  left_join(
+    data.frame(sample_data(ps_filt)) %>% rownames_to_column("SampleID"),
+    by = "SampleID"
+  )
+
+write.csv(
+  alpha_df,
+  file.path(outdir, "Table_2_alpha_diversity_values.csv"),
+  row.names = FALSE
+)
+
+# Model adjusts for Study and Tissue.Type
+alpha_model_shannon <- lm(
+  Shannon ~ Condition * Library + Study + Tissue.Type,
+  data = alpha_df
+)
+
+alpha_model_observed <- lm(
+  Observed ~ Condition * Library + Study + Tissue.Type,
+  data = alpha_df
+)
+
+alpha_model_simpson <- lm(
+  Simpson ~ Condition * Library + Study + Tissue.Type,
+  data = alpha_df
+)
+
+write.csv(
+  broom::tidy(anova(alpha_model_shannon)),
+  file.path(outdir, "Table_3A_alpha_Shannon_model.csv"),
+  row.names = FALSE
+)
+
+write.csv(
+  broom::tidy(anova(alpha_model_observed)),
+  file.path(outdir, "Table_3B_alpha_Observed_model.csv"),
+  row.names = FALSE
+)
+
+write.csv(
+  broom::tidy(anova(alpha_model_simpson)),
+  file.path(outdir, "Table_3C_alpha_Simpson_model.csv"),
+  row.names = FALSE
+)
+
+p_alpha <- ggplot(alpha_df, aes(x = Condition, y = Shannon, fill = Condition)) +
+  geom_boxplot(outlier.shape = NA) +
+  geom_jitter(width = 0.15, alpha = 0.5, size = 1.5) +
+  facet_wrap(~ Library, scales = "free_x") +
+  theme_bw() +
+  labs(x = NULL, y = "Shannon diversity", fill = "Condition")
+
+ggsave(
+  file.path(outdir, "Fig_1_Shannon_diversity_by_condition_and_library.png"),
+  p_alpha,
+  width = 8,
+  height = 4,
+  dpi = 300
+)
+```
+
+
+
+
+```{r}
+# ----------------------------
+# 4. Beta diversity: Bray-Curtis PCoA and PERMANOVA
+# ----------------------------
+
+ps_rel <- transform_sample_counts(ps_filt, function(x) x / sum(x))
+
+bray_dist <- phyloseq::distance(ps_rel, method = "bray")
+ord_bray <- ordinate(ps_rel, method = "PCoA", distance = bray_dist)
+
+p_bray <- plot_ordination(ps_rel, ord_bray, color = group_col, shape = platform_col) +
+  geom_point(size = 2.8, alpha = 0.75) +
+  theme_bw() +
+  labs(color = "Condition", shape = "Library")
+
+ggsave(
+  file.path(outdir, "Fig_2_BrayCurtis_PCoA_condition_library.png"),
+  p_bray,
+  width = 6.5,
+  height = 5,
+  dpi = 300
+)
+
+meta_bray <- data.frame(sample_data(ps_rel))
+bray_mat <- as.matrix(bray_dist)
+bray_dist <- as.dist(bray_mat[rownames(meta_bray), rownames(meta_bray)])
+
+permanova_all <- vegan::adonis2(
+  bray_dist ~ Condition * Library + Study + Tissue.Type,
+  data = meta_bray,
+  permutations = 99,
+  by = "terms"
+)
+
+write.csv(
+  as.data.frame(permanova_all),
+  file.path(outdir, "Table_4_PERMANOVA_Bray_condition_library_study_tissue.csv")
+)
+
+# Dispersion test
+disp <- vegan::betadisper(bray_dist, meta_bray[[group_col]])
+disp_test <- vegan::permutest(disp, permutations = 999)
+
+capture.output(
+  disp_test,
+  file = file.path(outdir, "Table_5_beta_dispersion_condition.txt")
+)
+```
+
+
+
+```{r}
+# ----------------------------
+# 5. Platform-specific PERMANOVA
+# ----------------------------
+
+run_platform_permanova <- function(lib) {
+  samps <- rownames(meta_bray)[meta_bray[[platform_col]] == lib]
+  d <- as.dist(bray_mat[samps, samps])
+  m <- meta_bray[samps, , drop = FALSE]
+
+  # Drop adjustment variables that have only one level within this library
+  covars <- c(study_col, tissue_col)
+  covars <- covars[sapply(m[covars], function(x) length(unique(x)) > 1)]
+
+  rhs <- paste(c(group_col, covars), collapse = " + ")
+
+  res <- vegan::adonis2(
+    as.formula(paste("d ~", rhs)),
+    data = m,
+    permutations = 99,
+    by = "terms"
+  )
+
+  as.data.frame(res) %>%
+    rownames_to_column("Term") %>%
+    mutate(Library = lib)
+}
+
+permanova_by_library <- bind_rows(
+  lapply(levels(meta_bray[[platform_col]]), run_platform_permanova)
+)
+
+write.csv(
+  permanova_by_library,
+  file.path(outdir, "Table_6_PERMANOVA_Bray_by_library.csv"),
+  row.names = FALSE
+)
+
+```
+
+
+
+```{r}
+# ----------------------------
+# 6. Differential abundance by library using ANCOM-BC2
+# Corrected version for your metadata
+# ----------------------------
+
+run_ancombc2_library <- function(lib) {
+
+  message("Running ANCOM-BC2 for library: ", lib)
+
+  meta0 <- data.frame(sample_data(ps_filt))
+
+  # Clean metadata labels
+  meta0$Condition <- trimws(as.character(meta0$Condition))
+  meta0$Library <- trimws(as.character(meta0$Library))
+  meta0$Study <- trimws(as.character(meta0$Study))
+  meta0$Tissue.Type <- trimws(as.character(meta0$Tissue.Type))
+
+  sample_data(ps_filt)$Condition <- factor(meta0$Condition)
+  sample_data(ps_filt)$Library <- factor(meta0$Library)
+  sample_data(ps_filt)$Study <- factor(meta0$Study)
+  sample_data(ps_filt)$Tissue.Type <- factor(meta0$Tissue.Type)
+
+  sample_data(ps_filt)$Condition <- relevel(
+    sample_data(ps_filt)$Condition,
+    ref = "Normal"
+  )
+
+  samps <- rownames(meta0)[meta0[[platform_col]] == lib]
+
+  ps_lib <- prune_samples(samps, ps_filt)
+  ps_lib <- prune_taxa(taxa_sums(ps_lib) > 0, ps_lib)
+
+  meta_lib <- data.frame(sample_data(ps_lib))
+
+  # Keep only samples with Normal or Tumor condition
+  keep_samples <- rownames(meta_lib)[meta_lib$Condition %in% c("Normal", "Tumor")]
+  ps_lib <- prune_samples(keep_samples, ps_lib)
+  ps_lib <- prune_taxa(taxa_sums(ps_lib) > 0, ps_lib)
+
+  meta_lib <- data.frame(sample_data(ps_lib))
+
+  ps_lib@sam_data$Condition <- droplevels(factor(ps_lib@sam_data$Condition))
+  ps_lib@sam_data$Study <- droplevels(factor(ps_lib@sam_data$Study))
+  ps_lib@sam_data$Tissue.Type <- droplevels(factor(ps_lib@sam_data$Tissue.Type))
+
+  ps_lib@sam_data$Condition <- relevel(ps_lib@sam_data$Condition, ref = "Normal")
+
+  # Remove studies with only one condition, because they do not help estimate Tumor vs Normal
+  meta_lib <- data.frame(sample_data(ps_lib))
+
+  valid_studies <- meta_lib %>%
+    dplyr::count(Study, Condition) %>%
+    tidyr::pivot_wider(
+      names_from = Condition,
+      values_from = n,
+      values_fill = 0
+    ) %>%
+    dplyr::filter(Normal > 0, Tumor > 0) %>%
+    dplyr::pull(Study)
+
+  keep_samples <- rownames(meta_lib)[meta_lib$Study %in% valid_studies]
+
+  ps_lib <- prune_samples(keep_samples, ps_lib)
+  ps_lib <- prune_taxa(taxa_sums(ps_lib) > 0, ps_lib)
+
+  meta_lib <- data.frame(sample_data(ps_lib))
+
+  ps_lib@sam_data$Condition <- droplevels(factor(ps_lib@sam_data$Condition))
+  ps_lib@sam_data$Study <- droplevels(factor(ps_lib@sam_data$Study))
+  ps_lib@sam_data$Tissue.Type <- droplevels(factor(ps_lib@sam_data$Tissue.Type))
+  ps_lib@sam_data$Condition <- relevel(ps_lib@sam_data$Condition, ref = "Normal")
+
+  message("Samples retained for ", lib, ": ", nsamples(ps_lib))
+  print(table(sample_data(ps_lib)$Condition))
+  print(table(sample_data(ps_lib)$Study, sample_data(ps_lib)$Condition))
+
+  # Primary model:
+  # Do not include Tissue.Type here because it is confounded with Study.
+  if (length(unique(sample_data(ps_lib)$Study)) > 1) {
+    fix_formula <- "Condition + Study"
+  } else {
+    fix_formula <- "Condition"
+  }
+
+  fit <- ANCOMBC::ancombc2(
+    data = ps_lib,
+    assay_name = "counts",
+    tax_level = NULL,
+    fix_formula = fix_formula,
+    p_adj_method = "BH",
+    prv_cut = min_prev,
+    lib_cut = 0,
+    group = "Condition",
+    struc_zero = TRUE,
+    neg_lb = TRUE,
+    alpha = 0.05,
+    global = FALSE,
+    pairwise = FALSE,
+    dunnet = FALSE,
+    trend = FALSE,
+    verbose = TRUE
+  )
+
+  res <- fit$res
+  tax_col <- if ("taxon" %in% colnames(res)) "taxon" else colnames(res)[1]
+
+  condition_lfc_cols <- grep("^lfc_Condition", colnames(res), value = TRUE)
+
+  if (length(condition_lfc_cols) == 0) {
+    stop("No Condition coefficient found for ", lib, ". Check colnames(fit$res).")
+  }
+
+  dplyr::bind_rows(lapply(condition_lfc_cols, function(lfc_col) {
+
+    contrast_name <- sub("^lfc_", "", lfc_col)
+
+    se_col <- sub("^lfc_", "se_", lfc_col)
+    p_col <- sub("^lfc_", "p_", lfc_col)
+    q_col <- sub("^lfc_", "q_", lfc_col)
+    diff_col <- sub("^lfc_", "diff_", lfc_col)
+
+    tibble::tibble(
+      Library = lib,
+      Model = fix_formula,
+      Contrast = contrast_name,
+      Taxon = res[[tax_col]],
+      logFC = res[[lfc_col]],
+      SE = res[[se_col]],
+      p_value = res[[p_col]],
+      q_value = res[[q_col]],
+      Significant = res[[diff_col]]
+    )
+  }))
+}
+
+da_results <- dplyr::bind_rows(
+  lapply(levels(factor(sample_data(ps_filt)[[platform_col]])), run_ancombc2_library)
+)
+
+write.csv(
+  da_results,
+  file.path(outdir, "Table_7_ANCOMBC2_differential_abundance_by_library.csv"),
+  row.names = FALSE
+)
+
+```
+
+
+
+
+```{r}
+# ----------------------------
+# 7. Shared and platform-specific CRC signatures
+# ----------------------------
+
+da_sig <- da_results %>%
+  filter(!is.na(q_value), q_value < 0.05, Significant == TRUE) %>%
+  mutate(Direction = ifelse(logFC > 0, "CRC_enriched", "Normal_enriched"))
+
+shared_signatures <- da_sig %>%
+  distinct(Taxon, Contrast, Direction, Library) %>%
+  count(Taxon, Contrast, Direction, name = "N_libraries") %>%
+  filter(N_libraries >= 2) %>%
+  arrange(desc(N_libraries), Taxon)
+
+platform_specific <- da_sig %>%
+  group_by(Taxon, Contrast, Direction) %>%
+  filter(n_distinct(Library) == 1) %>%
+  ungroup()
+
+write.csv(
+  shared_signatures,
+  file.path(outdir, "Table_8_shared_crc_signatures_across_libraries.csv"),
+  row.names = FALSE
+)
+
+write.csv(
+  platform_specific,
+  file.path(outdir, "Table_9_library_specific_crc_signatures.csv"),
+  row.names = FALSE
+)
+
+effect_wide <- da_results %>%
+  select(Taxon, Contrast, Library, logFC) %>%
+  pivot_wider(names_from = Library, values_from = logFC)
+
+write.csv(
+  effect_wide,
+  file.path(outdir, "Table_10_cross_library_logFC_concordance.csv"),
+  row.names = FALSE
+)
+```
+
+
+
+```{r}
+library(tidyverse)
+library(ggplot2)
+library(pheatmap)
+
+# Clean ANCOM-BC2 results
+da_plot <- da_results %>%
+  mutate(
+    neg_log10_q = -log10(q_value),
+    Direction = case_when(
+      q_value < 0.05 & logFC > 0 ~ "Tumor enriched",
+      q_value < 0.05 & logFC < 0 ~ "Normal enriched",
+      TRUE ~ "Not significant"
+    )
+  )
+```
+
+
+```{r}
+p_volcano <- ggplot(
+  da_plot,
+  aes(x = logFC, y = neg_log10_q, color = Direction)
+) +
+  geom_point(alpha = 0.7, size = 1.8) +
+  facet_wrap(~ Library, scales = "free") +
+  scale_color_manual(
+    values = c(
+      "Tumor enriched" = "#B2182B",
+      "Normal enriched" = "#2166AC",
+      "Not significant" = "grey70"
+    )
+  ) +
+  geom_vline(xintercept = 0, linetype = "dashed", color = "grey40") +
+  geom_hline(yintercept = -log10(0.05), linetype = "dotted", color = "grey40") +
+  theme_bw() +
+  labs(
+    x = "ANCOM-BC2 log fold-change",
+    y = "-log10(q value)",
+    color = NULL
+  )
+
+ggsave(
+  file.path(outdir, "Fig_ANCOMBC2_volcano_by_library.png"),
+  p_volcano,
+  width = 10,
+  height = 4,
+  dpi = 300
+)
+```
+
+
+```{r}
+top_sig_taxa <- da_plot %>%
+  filter(q_value < 0.05) %>%
+  group_by(Taxon) %>%
+  summarise(best_q = min(q_value, na.rm = TRUE), .groups = "drop") %>%
+  arrange(best_q) %>%
+  slice_head(n = 30) %>%
+  pull(Taxon)
+
+p_dot <- da_plot %>%
+  filter(Taxon %in% top_sig_taxa) %>%
+  ggplot(aes(x = Library, y = reorder(Taxon, logFC), color = logFC, size = -log10(q_value))) +
+  geom_point(alpha = 0.9) +
+  scale_color_gradient2(
+    low = "#2166AC",
+    mid = "white",
+    high = "#B2182B",
+    midpoint = 0
+  ) +
+  theme_bw() +
+  labs(
+    x = NULL,
+    y = NULL,
+    color = "logFC",
+    size = "-log10(q)"
+  )
+
+ggsave(
+  file.path(outdir, "Fig_ANCOMBC2_dotplot_top_taxa.png"),
+  p_dot,
+  width = 7,
+  height = 8,
+  dpi = 300
+)
+```
+
+
+
+```{r}
+heat_df <- da_plot %>%
+  filter(q_value < 0.05) %>%
+  group_by(Taxon) %>%
+  filter(n_distinct(Library) >= 2) %>%
+  ungroup() %>%
+  select(Taxon, Library, logFC) %>%
+  pivot_wider(names_from = Library, values_from = logFC, values_fill = 0)
+
+heat_mat <- heat_df %>%
+  column_to_rownames("Taxon") %>%
+  as.matrix()
+
+pheatmap(
+  heat_mat,
+  color = colorRampPalette(c("#2166AC", "white", "#B2182B"))(100),
+  cluster_rows = TRUE,
+  cluster_cols = FALSE,
+  fontsize_row = 7,
+  filename = file.path(outdir, "Fig_ANCOMBC2_logFC_heatmap2.png"),
+  width = 7,
+  height = 9
+)
+```
+
