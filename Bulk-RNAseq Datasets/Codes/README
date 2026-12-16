@@ -1,2 +1,2 @@
-##Downloading paired-end fastq files##
+*Downloading paired-end fastq files*
 download.sh was used to download paired-end fastq files for each study using the SRA IDs for each respective study.
