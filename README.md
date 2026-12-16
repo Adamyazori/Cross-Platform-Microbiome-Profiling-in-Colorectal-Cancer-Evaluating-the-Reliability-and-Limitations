@@ -1,4 +1,4 @@
-# Platform-aware microbial signatures classify colorectal tumors: a cross-platform comparison
+# Cross-Platform Microbiome Profiling in Colorectal Cancer: Evaluating the Reliability and Limitations of RNA-seq-Derived Microbial Signatures
 
 This repository holds the code, processed data and intermediate objects for a cross-platform analysis of the colorectal cancer (CRC) microbiome. Publicly available **16S rRNA amplicon**, **shotgun metagenomic (WGS)** and **bulk RNA-seq** datasets of tumor and normal samples were reprocessed with one pipeline per platform. The results were harmonised at genus level and compared, and the shared signatures were used to build tumor-versus-normal classifiers.
 
