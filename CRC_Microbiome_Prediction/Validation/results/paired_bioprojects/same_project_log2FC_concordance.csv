@@ -1,3 +1,0 @@
-"comparison","genera_A","genera_B","shared_genera","spearman_rho_log2FC","spearman_p","sig_A","sig_B","sig_both","sig_both_same_direction"
-"PRJEB6070 WGS vs S16 (same project)",115,157,50,-0.0872509003601441,0.546839214618767,32,0,0,0
-"PRJNA743150 RNAseq vs S16 (same project)",7,316,4,NA,NA,2,1,0,0

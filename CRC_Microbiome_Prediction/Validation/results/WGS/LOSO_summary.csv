@@ -1,2 +1,0 @@
-"platform","n_studies","n_studies_with_both_classes","median_study_AUC","min_study_AUC","max_study_AUC","sample_weighted_mean_study_AUC","pooled_AUC_all_heldout_predictions"
-"WGS",4,3,0.547222222222222,0.379331042761932,0.708978328173375,0.411906481801342,0.31656285969385
