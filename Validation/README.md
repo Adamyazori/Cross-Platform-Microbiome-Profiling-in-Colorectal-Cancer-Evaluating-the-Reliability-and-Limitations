@@ -1,4 +1,4 @@
-# Reviewer 2 validation analyses
+# validation analyses
 
 Analyses requested by Reviewer 2: (1) leave-one-study-out (LOSO) validation, (2) uniformly nested feature
 selection, (3) within-BioProject cross-platform comparisons for the three BioProjects that appear in two platforms.
@@ -25,9 +25,9 @@ Shared functions: `code/00_functions.R`. Run from the folder that contains `revi
   computed against all 16,076 ASVs (k = 804), and each fit checks that no dropped ASV could have entered the top 5%
   (the run stops otherwise; it never stopped).
 
-## Differences from the published models (read before comparing numbers)
-The published WGS and RNA-seq models used univariable screening/stepwise selection in SAS with screening done once on
-all samples; the published 16S model used LASSO in R with screening on all samples. Here one LASSO pipeline is used for
+## Differences from the original models (read before comparing numbers)
+The original WGS and RNA-seq models used univariable screening/stepwise selection in SAS with screening done once on
+all samples; the original 16S model used LASSO in R with screening on all samples. Here one LASSO pipeline is used for
 all platforms and every selection step is repeated inside each training set. The change in AUC therefore reflects both
 nesting and the change of selection method for WGS and RNA-seq; for 16S the method is the same and the change reflects
 nesting.
