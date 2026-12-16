@@ -1,0 +1,2 @@
+"platform","n_studies","n_studies_with_both_classes","median_study_AUC","min_study_AUC","max_study_AUC","sample_weighted_mean_study_AUC","pooled_AUC_all_heldout_predictions"
+"RNAseq",10,9,0.64042303172738,0.54320987654321,0.788,0.656865218885898,0.500311367753623
