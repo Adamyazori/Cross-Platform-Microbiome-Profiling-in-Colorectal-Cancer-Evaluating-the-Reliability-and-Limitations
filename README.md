@@ -145,7 +145,7 @@ Sample counts below are taken from the analysis-ready metadata in `CRC_Microbiom
 | PRJEB34333 | FFPE | 40 | 36 |
 | PRJEB6070 | Stool | 238 | 406 |
 | PRJNA1028158 | Mucosa | 19 | 17 |
-| PRJNA995580 | FF | 0 | 167 |
+| PRJNA941834 | FF | 0 | 167 |
 
 ### Bulk RNA-seq: 10 BioProjects, 468 samples (192 normal, 276 tumor)
 
@@ -362,9 +362,9 @@ cd Platform-aware-microbial-signatures-classify-colorectal-tumors-a-cross-platfo
 ## Known issues and notes
 
 - **Leakage in the prediction scripts.** In `CRC_Microbiome_Prediction/`, the top-5 % ranking and the univariable or stepwise screening are done on the full dataset **before** the outer cross-validation. Cross-validated AUCs may therefore be optimistic. The CoreScore notebook does its model fitting and class balancing within training folds, but its core genus panel also comes from ANCOM-BC2 on the full data. No study-level (leave-one-study-out) validation is included.
-- **Execution status.** The SAS script was rerun in SAS Studio, but exact reproducibility of the WGS cross-validation has not been confirmed. The R prediction script has not been execution-tested end to end.
-- **Host-removal script for RNA-seq.** `Bulk-RNAseq Datasets/Codes/BTMAP.sh` is a copy of the WGS script, and its input path still points to a WGS folder (`PRJNA941834/WGS/TRIM`). Check which reads the RNA-seq Kraken2 step actually used.
-- **Extra WGS tables.** `WGS Datasets/Data/` contains merged tables for PRJNA941834, which is not among the four BioProjects in the analysis-ready WGS metadata.
+- **Execution status.** The SAS & R scripts was rerun in SAS & R Studio for reproducibility of the WGS cross-validation has been run and confirmed in an R studio on windows. The R prediction script has been execution-tested end to end in this system and therefore its application in other systems has not been validated.
+- **Host-removal script for RNA-seq.** `Bulk-RNAseq Datasets/Codes/BTMAP.sh, SAMtools.sh, trimGalore.sh and/or Bowtie2.sh` is/are a copy of the WGS script (same scripts were used with just minor changes), and its input path still points to a WGS folder (`eg PRJNA941834/WGS/TRIM`). Hence all RNA-seq/WGS raw sample processing were adopted for one another..
+- **Extra WGS tables.** `WGS Datasets/Data/` contains merged tables for PRJNA995580, which is not among the four BioProjects in the analysis-ready WGS metadata.
 - **Metadata whitespace.** Two RNA-seq samples (SRR22801652, SRR22801653) have a trailing space in the study label (`"PRJNA913584 "`). The analysis notebooks apply `trimws()`, but a raw `table()` will list PRJNA913584 twice.
 - **PERMANOVA permutations.** `adonis2` uses `permutations = 99` in the base notebook. Increase this (for example to 999) for final P values.
 - **Folder names with spaces** (`WGS Datasets/`, `Bulk-RNAseq Datasets/`) must be quoted on the command line.
