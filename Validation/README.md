@@ -1,6 +1,6 @@
-# validation analyses
+# Validation analysis
 
-Analyses requested by Reviewer 2: (1) leave-one-study-out (LOSO) validation, (2) uniformly nested feature
+Analysis requested by Reviewer 2: (1) leave-one-study-out (LOSO) validation, (2) uniformly nested feature
 selection, (3) within-BioProject cross-platform comparisons for the three BioProjects that appear in two platforms.
 
 ## Run order (R 4.5; packages phyloseq, glmnet 5.0, pROC 1.19)
