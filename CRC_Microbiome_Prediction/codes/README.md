@@ -25,4 +25,4 @@ The following input files are included in `data/`. File names match the scripts.
 
 ## Analysis status
 
-These scripts preserve the historical analysis, including exploratory steps and feature screening before outer cross-validation. The SAS script was rerun in SAS Studio; exact WGS cross-validation reproducibility remains to be checked. The R script has not yet been execution-tested. Additional training-only feature selection and study-level validation are not included. Input data are included for collaborator verification. Confirm redistribution permissions before public release.
+These scripts preserve the historical analysis, including exploratory steps and feature screening before outer cross-validation. The SAS script was rerun in SAS Studio; exact WGS cross-validation reproducibility has been tested and checked. The R script has been execution-tested. Additional training-only feature selection and study-level validation are included in a different folder. Input data are included for collaborator verification. Confirm redistribution permissions before public release.
