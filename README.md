@@ -376,10 +376,10 @@ cd Cross-Platform-Microbiome-Profiling-in-Colorectal-Cancer-Evaluating-the-Relia
 
 If you use this code or the processed data, please cite:
 
-> Adams S, *et al.* Platform-aware microbial signatures classify colorectal tumors: a cross-platform comparison. *[Journal, year, DOI to be added]*
+> Adams S, *et al.* Cross-Platform Microbiome Profiling in Colorectal Cancer: Evaluating the Reliability and Limitations of RNA-seq-Derived Microbial Signatures. *[Journal, year, DOI to be added]*
 
 Please also cite the original studies behind each BioProject listed in [Datasets](#datasets), and the tools listed above (DADA2, Kraken2, Bracken, phyloseq, ANCOM-BC2, glmnet and others).
 
 **Contact:** Seidu Adams, Michigan State University (adamssei@msu.edu)
 
-**License:** *[none specified; add a LICENSE file, for example MIT for code and CC BY 4.0 for data]*
+**License:** *MIT for code and CC BY 4.0 for data*
