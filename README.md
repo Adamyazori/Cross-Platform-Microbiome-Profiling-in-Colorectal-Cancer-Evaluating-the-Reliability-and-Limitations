@@ -345,8 +345,8 @@ The 16S launcher on the HPC loads the module `R-bundle-CRAN/2025.10-foss-2025a`.
 Steps 1–3 need an HPC cluster and the raw data. Steps 4–8 can be run on a workstation from the objects in this repository.
 
 ```bash
-git clone https://github.com/Adamyazori/Platform-aware-microbial-signatures-classify-colorectal-tumors-a-cross-platform-comparison-.git
-cd Platform-aware-microbial-signatures-classify-colorectal-tumors-a-cross-platform-comparison-
+git clone https://github.com/Adamyazori/Cross-Platform-Microbiome-Profiling-in-Colorectal-Cancer-Evaluating-the-Reliability-and-Limitations-.git
+cd Cross-Platform-Microbiome-Profiling-in-Colorectal-Cancer-Evaluating-the-Reliability-and-Limitations-
 ```
 
 1. **Raw data (optional).** Edit the accession list and paths in each `download.sh`, then submit the scripts in the order given in Steps 1–3 (`sbatch <script>.sh`). All scripts contain absolute paths from the original cluster (`/mnt/scratch/...`). Change these paths, and the `--mail-user` line, before running.
